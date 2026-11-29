@@ -1,0 +1,523 @@
+---
+title: "entrega final"
+author: "GONZALO DEMARÍA"
+date: "2026-11-29"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Preparación de los datos
+
+## Paquetes
+
+
+
+```{r}
+library(survival)
+library(eha)
+library(muhaz)
+library(tidyverse)
+library(mstate)
+library(ggsurvfit)
+library(survminer)
+library(cmprsk)
+```
+
+## Datos
+
+Se carga el conjunto `rotterdam` del paquete `survival`.
+
+```{r}
+datos=rotterdam
+```
+
+## Construcción del evento y del tiempo
+
+Se define el tiempo hasta el primer evento, en años, y el tipo de evento: 1 recaída, 2 muerte sin recaída y 0 censura.
+
+```{r}
+datos$tiempo  <- ifelse(datos$recur == 1, datos$rtime, datos$dtime) / 365.25
+datos$causa   <- ifelse(datos$recur == 1, 1, ifelse(datos$death == 1, 2, 0))
+datos$causa_f <- factor(datos$causa, 0:2, c("censura", "recurrencia", "muerte sin recurrencia"))
+```
+
+## Variables transformadas y término de tiempo
+
+Se crean `lnodes` (logaritmo de ganglios más 1), las variables indicadoras del tamaño del tumor respecto a la categoría de 20 mm o menos y la función `tt_fun`, que define el efecto que varía con el logaritmo del tiempo.
+
+```{r}
+datos$lnodes <- log(datos$nodes + 1)
+datos$size2  <- as.numeric(datos$size == "20-50")
+datos$size3  <- as.numeric(datos$size == ">50")
+
+tt_fun <- function(x, t, ...) x * log(t)
+```
+
+# Descripción de los datos
+
+## Recaída y muerte
+
+Tabla cruzada de recaída y muerte, de donde sale la distribución de las pacientes según la evolución observada.
+
+```{r}
+table(recaida = datos$recur, muerte = datos$death)
+```
+
+## Pacientes con muerte sin recaída registrada
+
+Cuenta las pacientes con muerte registrada, sin recaída y con tiempo de recaída anterior al de muerte. Son las 43 que se toman como muerte sin recaída.
+
+```{r}
+ignore <- with(datos, recur == 0 & death == 1 & rtime < dtime)
+table(ignore)
+```
+
+## Edad según el evento observado
+
+Diagrama de cajas de la edad en la cirugía según el evento observado 
+
+```{r fig-edad-evento}
+ggplot(datos, aes(x = causa_f, y = age)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.08, size = 0.7) +
+  scale_x_discrete(labels = c("Censura", "Recaída", "Muerte sin recaída")) +
+  labs(x = NULL, y = "Edad en la cirugía (años)",
+       title = "Edad según el evento observado",
+       caption = "Fuente: elaboración propia con datos rotterdam (paquete survival)") +
+  theme_minimal()
+```
+
+## Edad según la evolución de la paciente
+
+Diagrama de cajas de la edad en la cirugía según la evolución, separando quienes recayeron y murieron de quienes recayeron y siguen vivas.
+
+```{r}
+datos$estado <- with(datos, ifelse(recur == 1 & death == 1, "Recaída y muerte",
+                            ifelse(recur == 1,               "Recaída, viva",
+                            ifelse(death == 1,               "Muerte sin recaída", "Censura"))))
+datos$estado <- factor(datos$estado, levels = c("Censura", "Recaída, viva", "Recaída y muerte", "Muerte sin recaída"))
+table(datos$estado)
+
+
+ggplot(datos, aes(x = estado, y = age)) +
+  geom_boxplot(outlier.shape = NA) +
+  geom_jitter(width = 0.15, alpha = 0.08, size = 0.7) +
+  labs(x = NULL, y = "Edad en la cirugía (años)",
+       title = "Edad según la evolución de la paciente",
+       caption = "Fuente: elaboración propia con datos rotterdam (paquete survival)") +
+  theme_minimal()
+
+```
+
+## Tiempos de censura y tiempo a la recaída
+
+Histograma de los tiempos de seguimiento de las pacientes censuradas 
+```{r}
+hist(datos$tiempo[datos$causa == 0], main = "Tiempos de censura",
+     xlab = "Años desde la cirugía")
+```
+
+# Forma funcional de las covariables
+
+
+
+
+
+## Edad
+
+Analizar efecto no lineal de age
+```{r}
+f_age_spl <- coxph(Surv(tiempo, causa == 1) ~ pspline(age) + meno + grade + hormon + chemo +
+                     size2 + size3 + lnodes, data = datos)
+summary(f_age_spl)
+```
+
+## Ganglios: lineal, logaritmo y spline
+
+Ajusta el modelo con ganglios lineales, con `log(nodes + 1)` y con spline, y compara los tres con el AIC.
+
+```{r}
+
+f_log  <- coxph(Surv(tiempo, causa == 1) ~ age + meno + grade + hormon + chemo +
+                  size2 + size3 + lnodes, data = datos)
+f_spl  <- coxph(Surv(tiempo, causa == 1) ~ age + meno + grade + hormon + chemo +
+                  size2 + size3 + pspline(nodes), data = datos)
+f_lin  <- coxph(Surv(tiempo, causa == 1) ~ age + meno + grade + hormon + chemo +
+                  size2 + size3 + nodes, data = datos)
+
+```
+
+```{r}
+termplot(f_age_spl, se = TRUE, terms = 1,
+         xlabs = "Edad (años)", ylabs = "Log del riesgo relativo",
+         main = "Efecto de la edad sobre el riesgo de recaída",
+         col.term = "red", col.se = "orange")
+```
+
+```{r}
+termplot(f_spl, se = TRUE, terms = 8,
+         xlabs = "Número de ganglios (nodes)", ylabs = "Log del riesgo relativo",
+         main = "Efecto de los ganglios sobre el riesgo de recaída",
+         col.term = "red", col.se = "orange")
+```
+## Curva del efecto de los ganglios
+
+Grafica el efecto estimado por el spline junto con el del logaritmo y el lineal, para ver cuál sigue mejor la curva.
+
+```{r fig-nodes-curva}
+pt  <- predict(f_spl, type = "terms", se.fit = TRUE)
+col <- grep("nodes", colnames(pt$fit))
+o   <- order(datos$nodes)
+x   <- datos$nodes[o]
+y   <- pt$fit[o, col]
+se  <- pt$se.fit[o, col]
+
+plot(x, y, type = "l", lwd = 2, ylim = range(y - 2 * se, y + 2 * se),
+     xlab = "Número de ganglios (nodes)", ylab = "log HR (centrado)")
+lines(x, y + 2 * se, lty = 2); lines(x, y - 2 * se, lty = 2)
+
+b_log <- coef(f_log)["lnodes"]
+lines(x, b_log * log(x + 1) - mean(b_log * log(datos$nodes + 1)), col = "red", lwd = 2)
+b_lin <- coef(f_lin)["nodes"]
+lines(x, b_lin * x - mean(b_lin * datos$nodes), col = "blue", lwd = 2, lty = 3)
+legend("bottomright", c("pspline (±2 EE)", "log(nodes+1)", "lineal"),
+       col = c("black", "red", "blue"), lwd = 2, lty = c(1, 1, 3), bty = "n")
+```
+
+# Análisis no paramétrico
+
+## Kaplan-Meier por grupos
+
+
+```{r km-grupos}
+km_nodes <- survfit(Surv(tiempo, causa == 1) ~ I(nodes > 0), data = datos)
+km_size  <- survfit(Surv(tiempo, causa == 1) ~ size,  data = datos)
+km_grade <- survfit(Surv(tiempo, causa == 1) ~ grade, data = datos)
+
+survdiff(Surv(tiempo, causa == 1) ~ I(nodes > 0), data = datos)
+survdiff(Surv(tiempo, causa == 1) ~ size,  data = datos)
+survdiff(Surv(tiempo, causa == 1) ~ grade, data = datos)
+```
+
+## Probabilidad de recaída según el tamaño
+
+Gráfico de la probabilidad acumulada de recaída (1 menos Kaplan-Meier) según el tamaño del tumor.
+
+```{r fig-km-size}
+ggsurvplot(km_size, data = datos, fun = "event",
+           xlab = "Años desde la cirugía",
+           ylab = "Probabilidad de recaída (1 − KM)",
+           legend.title = "Tamaño (mm)", legend.labs = levels(datos$size),
+           title = "Recaída según tamaño del tumor (muerte censurada)")
+```
+
+## Probabilidad de recaída según el grado
+
+Gráfico de la probabilidad acumulada de recaída 
+
+```{r fig-km-grade}
+ggsurvplot(km_grade, data = datos, fun = "event",
+           xlab = "Años desde la cirugía",
+           ylab = "Probabilidad de recaída (1 − KM)",
+           legend.title = "Grado", legend.labs = levels(factor(datos$grade)),
+           title = "Recaída según grado del tumor (muerte censurada)")
+```
+
+# Riesgos competitivos: Kaplan-Meier contra incidencia acumulada
+
+## Kaplan-Meier de recaída y de muerte
+
+Kaplan meier con cencusra por muerte sin recaida y con censura por recaida.
+
+```{r}
+km_rec <- survfit(Surv(tiempo, causa == 1) ~ 1, data = datos)
+km_mue <- survfit(Surv(tiempo, causa == 2) ~ 1, data = datos)
+km_rec
+summary(km_rec, times = c(1, 2, 5, 10))
+```
+
+## Incidencia acumulada de Aalen-Johansen
+
+Estima la incidencia acumulada de recaída y de muerte sin recaída considerando los tres estados, y la muestra a los 5 y 10 años.
+
+```{r cif}
+cif <- survfit(Surv(tiempo, causa_f) ~ 1, data = datos)  
+summary(cif, times = c(5, 10))
+```
+
+## Figura de Kaplan-Meier contra incidencia acumulada
+
+Comparación de los dos anteriores.
+
+```{r fig-cif-vs-km}
+ci1  <- cif$pstate[, "recurrencia"]
+ci2  <- cif$pstate[, "muerte sin recurrencia"]
+tcif <- cif$time                                
+par(mar = c(5, 5, 2, 5))
+plot(km_rec$time, 1 - km_rec$surv, type = "s", lwd = 1, col = "lightblue",
+     ylim = c(0, 1), xlim = c(0, 15), axes = FALSE,
+     xlab = "Años desde la cirugía", ylab = "Probabilidad de recaída",
+      main = "Kaplan-Meier vs. Riesgo competitivo")
+lines(km_mue$time, km_mue$surv, type = "s", lwd = 1, col = "lightgreen")  
+lines(tcif, ci1,     type = "s", lwd = 2, col = "blue")                   
+lines(tcif, 1 - ci2, type = "s", lwd = 2, col = "green3")                 
+axis(1); axis(2, at = seq(0, 1, .2), las = 1)
+axis(4, at = seq(0, 1, .2), labels = seq(1, 0, -.2), las = 1)             
+mtext("Probabilidad de muerte sin recaída", side = 4, line = 3)
+box()
+text(8, 0.22, "Recaída")
+text(4, 0.85, "Muerte sin\nrecaída")
+
+```
+
+## Cuadro de Kaplan-Meier contra incidencia acumulada
+
+Tabla con la probabilidad de recaída y de muerte sin recaída a los 5, 10 y 15 años según cada método, y la diferencia en puntos porcentuales.
+
+```{r tabla-km-cif}
+t0   <- c(5, 10, 15)
+km_r <- summary(km_rec, times = t0, extend = TRUE)$surv   # S(t): sin recaída
+km_m <- summary(km_mue, times = t0, extend = TRUE)$surv   # S(t): sin muerte sin recaída
+cs   <- summary(cif, times = t0, extend = TRUE)
+ci_r <- cs$pstate[, "recurrencia"]
+ci_m <- cs$pstate[, "muerte sin recurrencia"]
+
+tabla <- data.frame(
+  anios      = t0,
+  rec_KM     = 1 - km_r,   rec_CIF = ci_r,   dif_rec_pp = 100 * ((1 - km_r) - ci_r),
+  mue_KM     = 1 - km_m,   mue_CIF = ci_m,   dif_mue_pp = 100 * ((1 - km_m) - ci_m)
+)
+round(tabla, 3)
+```
+
+# Selección de variables
+
+## Selección hacia atrás por AIC
+
+Parte del modelo completo y va eliminando variables mientras el AIC baje.
+
+```{r}
+full <- coxph(Surv(tiempo, causa == 1) ~ age + meno + size + grade + er + pgr +
+                hormon + chemo + pspline(nodes), data = datos)
+sel_aic <- step(full, direction = "backward")    
+formula(sel_aic)
+```
+
+## Aporte de la menopausia
+
+Compara el modelo con y sin la variable mediante el test de razón de verosimilitud.
+
+```{r}
+mod_con <- coxph(Surv(tiempo, causa == 1) ~ age + meno + grade + lnodes + hormon + chemo +
+                   size2 + size3, data = datos)       # CON meno
+
+mod_sin <- coxph(Surv(tiempo, causa == 1) ~ age + grade + lnodes + hormon + chemo +
+                   size2 + size3, data = datos)       # SIN meno
+
+anova(mod_con, mod_sin)
+
+```
+
+## Correlación entre edad y menopausia
+
+
+
+```{r}
+cor(datos$age, datos$meno)
+
+```
+
+# Modelo de Cox de causa específica
+
+## Modelo sin términos de tiempo
+
+```{r}
+mod_ph <- coxph(Surv(tiempo, causa == 1) ~ age + grade + lnodes + hormon + chemo +
+                  size2 + size3, data = datos)
+summary(mod_ph)
+```
+
+## Test de riesgos proporcionales con el tamaño como una sola variable
+
+```{r}
+mod_simple <- coxph(Surv(tiempo, causa == 1) ~ age + grade + lnodes + hormon + chemo + size, data = datos)
+cox.zph(mod_simple, transform = function(t) log(t))
+```
+
+## Test de riesgos proporcionales
+
+Test de Schoenfeld para cada covariable del modelo final, con el tiempo en escala logarítmica, y los gráficos de los residuos suavizados.
+
+```{r}
+zl <- cox.zph(mod_ph, transform = function(t) log(t))
+zl
+plot(zl)
+```
+
+## Modelo con efectos que varían en el tiempo
+
+Creación de variable tiempo dependientes
+
+```{r}
+mod_tt <- coxph(Surv(tiempo, causa == 1) ~ age + grade + lnodes + hormon + chemo +
+                  size2 + size3 + tt(size2) + tt(size3)+tt(lnodes),
+                data = datos, tt = tt_fun)
+summary(mod_tt)
+```
+
+## Coeficientes y test de los términos de tiempo
+
+```{r}
+bc <- coef(mod_tt)
+```
+
+# Diagnóstico
+
+## Residuos de Schoenfeld del tamaño con la recta del modelo
+
+Grafica los residuos de Schoenfeld escalados del tamaño y superpone la recta `beta + gamma * log(t)` del modelo con tiempo. Si la recta queda dentro de la banda, el término de tiempo describe bien el efecto.
+
+```{r}
+par(mfrow = c(1, 2), mar = c(5, 4.5, 4, 1))
+plot(zl, var = "size2", xlab = "Años desde la cirugía (escala log)", ylab = expression(beta(t)),
+     main = "Tamaño 20-50 vs. <=20")
+abline(a = bc["size2"], b = bc["tt(size2)"], col = "red", lwd = 2); abline(h = 0, lty = 3)
+plot(zl, var = "size3", xlab = "Años desde la cirugía (escala log)", ylab = expression(beta(t)),
+     main = "Tamaño >50 vs. <=20")
+abline(a = bc["size3"], b = bc["tt(size3)"], col = "red", lwd = 2); abline(h = 0, lty = 3)
+par(mfrow = c(1, 1))
+```
+
+## Residuos de Schoenfeld de los ganglios con la recta del modelo
+
+Mismo gráfico para `log(ganglios + 1)`, con la recta del término de tiempo.
+
+```{r fig-schoenfeld-nodes}
+plot(zl, var = "lnodes", xlab = "Años desde la cirugía (escala log)", ylab = expression(beta(t)),
+     main = "Residuos de gánglios")
+abline(a = bc["lnodes"], b = bc["tt(lnodes)"], col = "red", lwd = 2); abline(h = 0, lty = 3)
+```
+
+## Observaciones influyentes
+
+
+```{r fig-dfbeta, fig.height=7}
+ggcoxdiagnostics(mod_ph, type = "dfbeta", ox.scale = "observation.id",
+                 ggtheme = theme_minimal())
+```
+
+## Residuos de Cox-Snell
+
+Compara el riesgo acumulado de los residuos de Cox-Snell
+
+```{r fig-coxsnell}
+ev <- as.numeric(datos$causa == 1)
+rC <- ev - residuals(mod_ph, type = "martingale")       # residuos de Cox-Snell
+km_rC <- survfit(Surv(rC, ev) ~ 1)
+cs_df <- data.frame(r = km_rC$time, H = -log(km_rC$surv))
+
+ggplot(cs_df, aes(r, H)) + geom_step() +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, colour = "red") +
+  labs(x = "Residuo de Cox-Snell", y = "Riesgo acumulado estimado de los residuos",
+       title = "Residuos de Cox-Snell: Cox de causa específica (recaída)",
+       caption = "Fuente: elaboración propia con datos rotterdam (paquete survival)") +
+  theme_minimal()
+```
+
+## Gráfico de bosque del modelo con tiempo
+
+Muestra los cocientes de hazards con sus intervalos de confianza del modelo con términos de tiempo.
+
+```{r fig-forest}
+ggforest(mod_tt, data = datos)
+```
+
+# Modelo de Fine-Gray
+
+## Fine-Gray con efectos que varían en el tiempo
+
+Ajusta el modelo de Fine-Gray con las mismas covariables que el Cox, con el efecto del tamaño y de los ganglios dependiente del logaritmo del tiempo.
+
+```{r fg}
+X <- model.matrix(~ age + grade + lnodes + hormon + chemo + size2 + size3,
+                  data = datos)[, -1]
+
+fg_tt <- crr(datos$tiempo, datos$causa, cov1 = X,
+             cov2 = X[, c("size2", "size3", "lnodes")],
+             tf = function(uft) cbind(log(uft), log(uft), log(uft)),
+             failcode = 1, cencode = 0)
+summary(fg_tt)
+```
+
+## Nombres comunes para comparar Cox y Fine-Gray
+
+Reordena los coeficientes y las matrices de covarianza de los dos modelos y les da los mismos nombres, para poder compararlos directamente.
+
+```{r}
+nom <- c(colnames(X), "tt_size2", "tt_size3", "tt_lnodes")
+
+orden <- c(colnames(X), "tt(size2)", "tt(size3)", "tt(lnodes)")
+bc2 <- coef(mod_tt)[orden];  Vc2 <- vcov(mod_tt)[orden, orden]
+names(bc2) <- nom;  dimnames(Vc2) <- list(nom, nom)
+
+bf <- fg_tt$coef;   Vf <- fg_tt$var
+names(bf) <- nom;   dimnames(Vf) <- list(nom, nom)
+```
+
+## Cuadro de las covariables con efecto constante
+
+Razón de tasas del Cox y razón de hazards de subdistribución del Fine-Gray, con intervalo de confianza y valor p, para las covariables sin término de tiempo.
+
+```{r}
+sin_tt <- c("age", "grade", "hormon", "chemo")
+fmt <- function(b, V, v) {
+  se <- sqrt(V[v, v])
+  sprintf("%.2f (%.2f, %.2f)", exp(b[v]), exp(b[v] - 1.96*se), exp(b[v] + 1.96*se))
+}
+pv <- function(b, V, v) format.pval(2*pnorm(-abs(b[v]/sqrt(V[v, v]))), eps = 0.001)
+
+tab_otras <- data.frame(
+  covariable = sin_tt,
+  HR    = sapply(sin_tt, function(v) fmt(bc2, Vc2, v)),
+  p_HR  = sapply(sin_tt, function(v) pv(bc2, Vc2, v)),
+  sHR   = sapply(sin_tt, function(v) fmt(bf, Vf, v)),
+  p_sHR = sapply(sin_tt, function(v) pv(bf, Vf, v)),
+  row.names = NULL)
+tab_otras
+```
+
+## Cuadro del tamaño y los ganglios en el tiempo
+
+Razón de tasas y razón de hazards de subdistribución del tamaño y de los ganglios a 0.5, 1, 2, 5 y 10 años, con intervalo de confianza.
+
+```{r}
+hr_gen <- function(b, V, main, ttn, t) {
+  l  <- b[main] + b[ttn]*log(t)
+  se <- sqrt(V[main, main] + log(t)^2*V[ttn, ttn] + 2*log(t)*V[main, ttn])
+  sprintf("%.2f (%.2f, %.2f)", exp(l), exp(l - 1.96*se), exp(l + 1.96*se))
+}
+tt_t <- c(0.5, 1, 2, 5, 10)
+bloque <- function(etq, main, ttn)
+  data.frame(variable = etq, anios = tt_t,
+             HR  = sapply(tt_t, function(t) hr_gen(bc2, Vc2, main, ttn, t)),
+             sHR = sapply(tt_t, function(t) hr_gen(bf,  Vf,  main, ttn, t)))
+
+tab_size <- rbind(bloque("20-50 vs <=20", "size2",  "tt_size2"),
+                  bloque(">50 vs <=20",   "size3",  "tt_size3"),
+                  bloque("log(ganglios+1)", "lnodes", "tt_lnodes"))
+tab_size
+```
+
+# Referencias de los paquetes
+
+Citas de los paquetes utilizados y la información de la sesión de R.
+
+```{r}
+citation("survival")
+citation("cmprsk")
+citation("survminer")
+citation("ggplot2")
+```
